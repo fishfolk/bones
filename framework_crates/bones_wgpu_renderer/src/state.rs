@@ -66,6 +66,53 @@ fn key_event_triggered(game: &bones::Game, key: bones::KeyCode, pressed: bool) -
         })
 }
 
+fn resolve_present_mode(
+    requested: wgpu::PresentMode,
+    supported: &[wgpu::PresentMode],
+) -> (wgpu::PresentMode, bool) {
+    match requested {
+        wgpu::PresentMode::AutoVsync => {
+            let mode = [wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo]
+                .into_iter()
+                .find(|m| supported.contains(m))
+                .unwrap_or(wgpu::PresentMode::Fifo);
+            (mode, false)
+        }
+        wgpu::PresentMode::AutoNoVsync => {
+            let mode = [
+                wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Fifo,
+            ]
+            .into_iter()
+            .find(|m| supported.contains(m))
+            .unwrap_or(wgpu::PresentMode::Fifo);
+            (mode, false)
+        }
+        explicit if supported.contains(&explicit) => (explicit, false),
+        _ => {
+            let fallback = [wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo]
+                .into_iter()
+                .find(|m| supported.contains(m))
+                .unwrap_or(wgpu::PresentMode::Fifo);
+            (fallback, true)
+        }
+    }
+}
+
+fn should_reconfigure_on_suboptimal(
+    current_size: winit::dpi::PhysicalSize<u32>,
+    configured_size: winit::dpi::PhysicalSize<u32>,
+    last_suboptimal_reconfigure_size: &mut Option<winit::dpi::PhysicalSize<u32>>,
+) -> bool {
+    if current_size != configured_size || *last_suboptimal_reconfigure_size != Some(current_size) {
+        *last_suboptimal_reconfigure_size = Some(current_size);
+        true
+    } else {
+        false
+    }
+}
+
 pub struct State {
     pub egui_renderer: EguiRenderer,
     pub pipelines: PipelineCache,
@@ -82,6 +129,8 @@ pub struct State {
     pub supported_present_modes: Vec<wgpu::PresentMode>,
     pub size: winit::dpi::PhysicalSize<u32>,
     needs_reconfigure: bool,
+    suboptimal_reconfigured_size: Option<winit::dpi::PhysicalSize<u32>>,
+    logged_present_mode: Option<wgpu::PresentMode>,
     egui_scale_factor: f32,
     egui_fonts_loaded: bool,
     preload_assets: bool,
@@ -163,7 +212,7 @@ impl State {
         let egui_renderer = EguiRenderer::new(&device, view_format, None, 1, &window);
         let line_buffers = line::LineBuffers::new(&device);
 
-        let state = Self {
+        let mut state = Self {
             egui_renderer,
             pipelines,
             line_buffers,
@@ -178,7 +227,9 @@ impl State {
             present_mode,
             supported_present_modes,
             size,
-            needs_reconfigure: false,
+            needs_reconfigure: true,
+            suboptimal_reconfigured_size: None,
+            logged_present_mode: None,
             egui_scale_factor: 1.0,
             egui_fonts_loaded: false,
             preload_assets,
@@ -199,45 +250,66 @@ impl State {
         self.size.width == 0 || self.size.height == 0
     }
 
-    fn resolved_present_mode(&self) -> wgpu::PresentMode {
-        if matches!(
-            self.present_mode,
-            wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync
-        ) || self.supported_present_modes.contains(&self.present_mode)
-        {
-            self.present_mode
-        } else {
-            tracing::warn!(
-                "Requested present mode {:?} is not supported by surface; falling back to AutoVsync",
-                self.present_mode
-            );
-            wgpu::PresentMode::AutoVsync
-        }
-    }
-
-    pub fn configure_surface(&self) {
+    pub fn configure_surface(&mut self) {
         if self.size.width == 0 || self.size.height == 0 {
+            self.needs_reconfigure = true;
             return;
         }
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let width = self.size.width.min(max_dim);
+        let height = self.size.height.min(max_dim);
+        let (present_mode, fell_back_from_unsupported) =
+            resolve_present_mode(self.present_mode, &self.supported_present_modes);
+
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.surface_format,
             view_formats: vec![self.surface_format.add_srgb_suffix()],
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            width: self.size.width,
-            height: self.size.height,
+            width,
+            height,
             desired_maximum_frame_latency: 2,
-            present_mode: self.resolved_present_mode(),
+            present_mode,
         };
         self.surface.configure(&self.device, &surface_config);
+        self.needs_reconfigure = false;
+
+        if self.logged_present_mode != Some(present_mode) {
+            if fell_back_from_unsupported {
+                tracing::warn!(
+                    "Requested present mode {:?} is not supported by surface (available: {:?}); falling back to {:?}",
+                    self.present_mode,
+                    self.supported_present_modes,
+                    present_mode,
+                );
+            }
+            let vsync = !matches!(
+                self.present_mode,
+                wgpu::PresentMode::AutoNoVsync
+                    | wgpu::PresentMode::Immediate
+                    | wgpu::PresentMode::Mailbox
+            );
+            tracing::info!(
+                vsync,
+                requested_present_mode = ?self.present_mode,
+                selected_present_mode = ?present_mode,
+                available_present_modes = ?self.supported_present_modes,
+                "Configured wgpu surface present mode"
+            );
+            self.logged_present_mode = Some(present_mode);
+        }
     }
 
     pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-        self.size = new_size;
-        if new_size.width == 0 || new_size.height == 0 {
+        if new_size == self.size && !self.needs_reconfigure {
             return;
         }
-        self.needs_reconfigure = false;
+        self.size = new_size;
+        self.suboptimal_reconfigured_size = None;
+        if new_size.width == 0 || new_size.height == 0 {
+            self.needs_reconfigure = true;
+            return;
+        }
         self.configure_surface();
     }
 
@@ -283,6 +355,10 @@ impl State {
         self.surface = surface;
         self.surface_format = new_format;
         self.supported_present_modes = cap.present_modes;
+        self.size = self.window.inner_size();
+        self.needs_reconfigure = true;
+        self.suboptimal_reconfigured_size = None;
+        self.logged_present_mode = None;
 
         if format_changed {
             let view_format = self.surface_format.add_srgb_suffix();
@@ -323,16 +399,52 @@ impl State {
         }
     }
 
+    fn sync_size_from_window(&mut self) {
+        let inner = self.window.inner_size();
+        if inner.width > 0 && inner.height > 0 {
+            self.size = inner;
+        }
+    }
+
     fn acquire_surface_texture(&mut self) -> AcquireOutcome {
+        if self.needs_reconfigure {
+            self.sync_size_from_window();
+            self.configure_surface();
+        }
+        if self.is_minimized() {
+            return AcquireOutcome::Skip;
+        }
+
         profiling::scope!("renderer::acquire_surface");
         match self.surface.get_current_texture() {
-            Ok(texture) => AcquireOutcome::Acquired(texture),
+            Ok(texture) => {
+                if texture.suboptimal {
+                    let current_size = self.window.inner_size();
+                    if should_reconfigure_on_suboptimal(
+                        current_size,
+                        self.size,
+                        &mut self.suboptimal_reconfigured_size,
+                    ) {
+                        self.needs_reconfigure = true;
+                    }
+                } else {
+                    self.suboptimal_reconfigured_size = None;
+                }
+                AcquireOutcome::Acquired(texture)
+            }
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.suboptimal_reconfigured_size = None;
+                self.sync_size_from_window();
                 self.configure_surface();
                 AcquireOutcome::Skip
             }
             Err(wgpu::SurfaceError::Timeout) => {
                 tracing::warn!("Timed out acquiring next swapchain texture");
+                let inner = self.window.inner_size();
+                if inner.width > 0 && inner.height > 0 && inner != self.size {
+                    self.size = inner;
+                    self.needs_reconfigure = true;
+                }
                 AcquireOutcome::Skip
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
@@ -340,13 +452,24 @@ impl State {
                 AcquireOutcome::OutOfMemory
             }
             Err(wgpu::SurfaceError::Other) => {
-                tracing::warn!("Failed to acquire swapchain texture (SurfaceError::Other)");
+                tracing::warn!(
+                    "Failed to acquire swapchain texture (SurfaceError::Other); reconfiguring surface"
+                );
+                self.suboptimal_reconfigured_size = None;
+                self.sync_size_from_window();
+                self.configure_surface();
                 AcquireOutcome::Skip
             }
         }
     }
 
     pub fn render(&mut self, game: &mut bones::Game) -> RenderOutcome {
+        if self.is_minimized() {
+            let inner = self.window.inner_size();
+            if inner.width > 0 && inner.height > 0 {
+                self.resize(inner);
+            }
+        }
         let is_minimized = self.is_minimized();
         self.sync_window_state(game);
 
@@ -412,11 +535,6 @@ impl State {
             return RenderOutcome::Minimized;
         }
 
-        if self.needs_reconfigure {
-            self.configure_surface();
-            self.needs_reconfigure = false;
-        }
-
         let surface_texture = match self.acquire_surface_texture() {
             AcquireOutcome::Acquired(tex) => tex,
             AcquireOutcome::Skip => {
@@ -431,10 +549,6 @@ impl State {
                 return RenderOutcome::OutOfMemory;
             }
         };
-
-        if surface_texture.suboptimal {
-            self.needs_reconfigure = true;
-        }
 
         let tex_extent = surface_texture.texture.size();
         if tex_extent.width == 0 || tex_extent.height == 0 {
@@ -530,13 +644,12 @@ impl State {
 
         {
             profiling::scope!("renderer::present");
-            self.window.pre_present_notify();
+            // Do NOT call `window.pre_present_notify()` here: on Wayland it registers a
+            // `wl_surface.frame` callback in winit that (1) throttles `RedrawRequested` to
+            // compositor VSync even when `.vsync(false)` (`Immediate`/`Mailbox`) is active, and
+            // (2) permanently deadlocks `RedrawRequested` if `vkQueuePresentKHR` returns
+            // `OUT_OF_DATE`/`LOST` without calling `wl_surface.commit()`.
             surface_texture.present();
-        }
-
-        if self.needs_reconfigure {
-            self.configure_surface();
-            self.needs_reconfigure = false;
         }
 
         RenderOutcome::Rendered
@@ -586,9 +699,6 @@ impl State {
             }
         };
 
-        if surface_texture.suboptimal {
-            self.needs_reconfigure = true;
-        }
         let tex_extent = surface_texture.texture.size();
         if tex_extent.width == 0 || tex_extent.height == 0 {
             self.needs_reconfigure = true;
@@ -621,13 +731,7 @@ impl State {
 
         self.queue.submit([encoder.finish()]);
         self.egui_renderer.free_pending_textures();
-        self.window.pre_present_notify();
         surface_texture.present();
-
-        if self.needs_reconfigure {
-            self.configure_surface();
-            self.needs_reconfigure = false;
-        }
         RenderOutcome::Rendered
     }
 
@@ -864,5 +968,77 @@ impl State {
                     });
             });
         Some(tex_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_present_mode_matches_wgpu_fallback_rules() {
+        assert_eq!(
+            resolve_present_mode(
+                wgpu::PresentMode::AutoNoVsync,
+                &[
+                    wgpu::PresentMode::Fifo,
+                    wgpu::PresentMode::Mailbox,
+                    wgpu::PresentMode::Immediate
+                ]
+            ),
+            (wgpu::PresentMode::Immediate, false)
+        );
+        assert_eq!(
+            resolve_present_mode(
+                wgpu::PresentMode::AutoNoVsync,
+                &[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]
+            ),
+            (wgpu::PresentMode::Mailbox, false)
+        );
+        assert_eq!(
+            resolve_present_mode(wgpu::PresentMode::AutoNoVsync, &[wgpu::PresentMode::Fifo]),
+            (wgpu::PresentMode::Fifo, false)
+        );
+        assert_eq!(
+            resolve_present_mode(
+                wgpu::PresentMode::AutoVsync,
+                &[wgpu::PresentMode::Fifo, wgpu::PresentMode::FifoRelaxed]
+            ),
+            (wgpu::PresentMode::FifoRelaxed, false)
+        );
+        assert_eq!(
+            resolve_present_mode(wgpu::PresentMode::AutoVsync, &[wgpu::PresentMode::Fifo]),
+            (wgpu::PresentMode::Fifo, false)
+        );
+        assert_eq!(
+            resolve_present_mode(
+                wgpu::PresentMode::Immediate,
+                &[wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate]
+            ),
+            (wgpu::PresentMode::Immediate, false)
+        );
+        assert_eq!(
+            resolve_present_mode(wgpu::PresentMode::Immediate, &[wgpu::PresentMode::Fifo]),
+            (wgpu::PresentMode::Fifo, true)
+        );
+    }
+
+    #[test]
+    fn suboptimal_reconfigure_guards_against_per_frame_thrashing() {
+        let size_a = winit::dpi::PhysicalSize::new(1280, 720);
+        let size_b = winit::dpi::PhysicalSize::new(1920, 1080);
+        let mut last = None;
+
+        // First suboptimal at current size schedules one reconfigure.
+        assert!(should_reconfigure_on_suboptimal(size_a, size_a, &mut last));
+        assert_eq!(last, Some(size_a));
+
+        // Repeated suboptimal at the exact same size does not thrash every frame.
+        assert!(!should_reconfigure_on_suboptimal(size_a, size_a, &mut last));
+
+        // If the window size actually changed, reconfigure again.
+        assert!(should_reconfigure_on_suboptimal(size_b, size_a, &mut last));
+        assert_eq!(last, Some(size_b));
+        assert!(!should_reconfigure_on_suboptimal(size_b, size_b, &mut last));
     }
 }

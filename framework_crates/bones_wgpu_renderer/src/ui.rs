@@ -156,7 +156,8 @@ impl EguiRenderer {
             self.renderer
                 .update_texture(device, queue, *id, image_delta);
         }
-        if !full_output.textures_delta.set.is_empty() && !full_output.textures_delta.free.is_empty()
+        if !full_output.textures_delta.set.is_empty()
+            && (!full_output.textures_delta.free.is_empty() || !self.pending_free.is_empty())
         {
             queue.submit([]);
         }
@@ -201,38 +202,43 @@ fn build_lazy_egui_loader(
     Arc::new(move |handle: bones::Handle<bones::Image>| {
         let untyped = handle.untyped();
         let cid = *assets.store.asset_ids.get(&untyped)?.value();
-        let asset = assets.store.assets.get(&cid)?;
-        let bones::Image::Data(data) = asset.data.try_cast_ref::<bones::Image>().ok()? else {
-            return None;
-        };
 
-        let color_image = if let Some(rgba) = data.as_rgba8() {
-            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-            if w > max_side || h > max_side {
-                tracing::warn!(
-                    "Skipping egui texture upload for {:?} ({}x{} exceeds max texture side {})",
-                    handle,
-                    w,
-                    h,
-                    max_side
-                );
+        // Copy pixel data and drop the DashMap shard guard before locking `tex_manager` so
+        // `AssetServer` locks and `egui`'s `TextureManager` lock never overlap.
+        let color_image = {
+            let asset = assets.store.assets.get(&cid)?;
+            let bones::Image::Data(data) = asset.data.try_cast_ref::<bones::Image>().ok()? else {
                 return None;
+            };
+
+            if let Some(rgba) = data.as_rgba8() {
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                if w > max_side || h > max_side {
+                    tracing::warn!(
+                        "Skipping egui texture upload for {:?} ({}x{} exceeds max texture side {})",
+                        handle,
+                        w,
+                        h,
+                        max_side
+                    );
+                    return None;
+                }
+                egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw())
+            } else {
+                let rgba = data.to_rgba8();
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                if w > max_side || h > max_side {
+                    tracing::warn!(
+                        "Skipping egui texture upload for {:?} ({}x{} exceeds max texture side {})",
+                        handle,
+                        w,
+                        h,
+                        max_side
+                    );
+                    return None;
+                }
+                egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw())
             }
-            egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw())
-        } else {
-            let rgba = data.to_rgba8();
-            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-            if w > max_side || h > max_side {
-                tracing::warn!(
-                    "Skipping egui texture upload for {:?} ({}x{} exceeds max texture side {})",
-                    handle,
-                    w,
-                    h,
-                    max_side
-                );
-                return None;
-            }
-            egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw())
         };
 
         let tex_id = tex_manager.write().alloc(
@@ -278,8 +284,13 @@ pub fn sync_assets_and_egui(game: &mut bones::Game, ctx: &egui::Context) {
     let mut fonts_changed = false;
     if let Some(mut asset_server) = game.get_shared_resource_mut::<bones::AssetServer>() {
         asset_server.handle_asset_changes(|server, handle| {
-            if let Some(cid) = server.store.asset_ids.get(&handle) {
-                if let Some(asset) = server.store.assets.get(cid.value()) {
+            let cid = server
+                .store
+                .asset_ids
+                .get(&handle)
+                .map(|entry| *entry.value());
+            if let Some(cid) = cid {
+                if let Some(asset) = server.store.assets.get(&cid) {
                     if asset.data.try_cast_ref::<bones::Font>().is_ok() {
                         fonts_changed = true;
                     }

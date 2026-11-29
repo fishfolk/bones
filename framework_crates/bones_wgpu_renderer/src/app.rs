@@ -27,6 +27,105 @@ use crate::{
 
 const MINIMIZED_TICK_INTERVAL: Duration = Duration::from_millis(16);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduleAction {
+    control_flow: ControlFlow,
+    request_redraw: bool,
+    exit: bool,
+}
+
+/// Tracks redraw scheduling and minimized throttling so visible windows always stay in
+/// `ControlFlow::Poll` with a guaranteed redraw queued and minimized windows step at ~60 Hz.
+#[derive(Default)]
+struct RedrawScheduler {
+    minimized_next_tick: Option<Instant>,
+    redraw_scheduled: bool,
+}
+
+impl RedrawScheduler {
+    fn schedule_active(&mut self) -> ScheduleAction {
+        self.minimized_next_tick = None;
+        self.redraw_scheduled = true;
+        ScheduleAction {
+            control_flow: ControlFlow::Poll,
+            request_redraw: true,
+            exit: false,
+        }
+    }
+
+    fn on_render_outcome(&mut self, outcome: RenderOutcome, now: Instant) -> ScheduleAction {
+        match outcome {
+            RenderOutcome::OutOfMemory => {
+                self.minimized_next_tick = None;
+                self.redraw_scheduled = false;
+                ScheduleAction {
+                    control_flow: ControlFlow::Wait,
+                    request_redraw: false,
+                    exit: true,
+                }
+            }
+            RenderOutcome::Minimized => {
+                // Throttle minimized stepping to ~60 Hz instead of spinning at 100% CPU.
+                let next_tick = now + MINIMIZED_TICK_INTERVAL;
+                self.minimized_next_tick = Some(next_tick);
+                self.redraw_scheduled = false;
+                ScheduleAction {
+                    control_flow: ControlFlow::WaitUntil(next_tick),
+                    request_redraw: false,
+                    exit: false,
+                }
+            }
+            RenderOutcome::Rendered | RenderOutcome::Skipped => self.schedule_active(),
+        }
+    }
+
+    fn on_about_to_wait(&mut self, is_minimized: bool, now: Instant) -> ScheduleAction {
+        if is_minimized {
+            if let Some(next_tick) = self.minimized_next_tick {
+                if now < next_tick {
+                    return ScheduleAction {
+                        control_flow: ControlFlow::WaitUntil(next_tick),
+                        request_redraw: false,
+                        exit: false,
+                    };
+                }
+            }
+            // Schedule the next minimized wake-up while requesting a redraw immediately so
+            // platforms delivering minimized redraws step at ~60 Hz and platforms deferring
+            // minimized redraws avoid 100% CPU spin.
+            let next_tick = now + MINIMIZED_TICK_INTERVAL;
+            self.minimized_next_tick = Some(next_tick);
+            self.redraw_scheduled = false;
+            return ScheduleAction {
+                control_flow: ControlFlow::WaitUntil(next_tick),
+                request_redraw: true,
+                exit: false,
+            };
+        }
+
+        // Window is visible: never throttle with `WaitUntil`, and guarantee a redraw is queued
+        // even if a previous redraw was dropped/coalesced or skipped during a focus/resize event.
+        self.minimized_next_tick = None;
+        let request_redraw = !std::mem::take(&mut self.redraw_scheduled);
+        ScheduleAction {
+            control_flow: ControlFlow::Poll,
+            request_redraw,
+            exit: false,
+        }
+    }
+}
+
+fn apply_schedule_action(event_loop: &ActiveEventLoop, window: &Window, action: ScheduleAction) {
+    if action.exit {
+        event_loop.exit();
+        return;
+    }
+    event_loop.set_control_flow(action.control_flow);
+    if action.request_redraw {
+        window.request_redraw();
+    }
+}
+
 pub struct WindowConfig {
     pub title: String,
     pub size: Vec2,
@@ -123,7 +222,7 @@ pub struct AppState {
     window_config: WindowConfig,
     last_frame_instant: Option<bones::Instant>,
     frame_time_history: VecDeque<f64>,
-    minimized_next_tick: Option<Instant>,
+    redraw_scheduler: RedrawScheduler,
 }
 
 impl App {
@@ -148,7 +247,7 @@ impl App {
             window_config,
             last_frame_instant: None,
             frame_time_history: VecDeque::with_capacity(20),
-            minimized_next_tick: None,
+            redraw_scheduler: RedrawScheduler::default(),
         }))
     }
 
@@ -274,7 +373,8 @@ impl AppState {
                 return;
             }
             gpu.state.sync_window_state(&mut self.game);
-            gpu.state.window.request_redraw();
+            let action = self.redraw_scheduler.schedule_active();
+            apply_schedule_action(event_loop, &gpu.state.window, action);
             return;
         }
 
@@ -367,22 +467,30 @@ impl AppState {
             adapter: Arc::new(adapter),
         });
 
-        window.request_redraw();
+        let action = self.redraw_scheduler.schedule_active();
+        apply_schedule_action(event_loop, &window, action);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(next_tick) = self.minimized_next_tick else {
+        if event_loop.exiting() {
+            return;
+        }
+        let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
-        let now = Instant::now();
-        if now >= next_tick {
-            self.minimized_next_tick = None;
-            if let Some(gpu) = self.gpu.as_ref() {
-                gpu.state.window.request_redraw();
+
+        if gpu.state.is_minimized() {
+            let inner = gpu.state.window.inner_size();
+            if inner.width > 0 && inner.height > 0 {
+                gpu.state.resize(inner);
+                gpu.state.sync_window_state(&mut self.game);
             }
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next_tick));
         }
+
+        let action = self
+            .redraw_scheduler
+            .on_about_to_wait(gpu.state.is_minimized(), Instant::now());
+        apply_schedule_action(event_loop, &gpu.state.window, action);
     }
 
     fn update_frame_diagnostics(
@@ -439,7 +547,85 @@ impl AppState {
         };
         let state = &mut gpu.state;
 
-        // Forward events to egui first (including key repeats for text editing).
+        if matches!(event, WindowEvent::RedrawRequested) {
+            // Mark the frame boundary immediately before opening `renderer::frame` so frame work
+            // aligns at `0 ms` on the left in `puffin_viewer` and any inter-frame OS/compositor
+            // wait appears on the right as headroom.
+            profiling::finish_frame!();
+
+            let outcome = {
+                profiling::scope!("renderer::frame");
+
+                #[cfg(not(target_arch = "wasm32"))]
+                if self
+                    .game
+                    .get_shared_resource::<bones::ExitBones>()
+                    .is_some_and(|exit| exit.0)
+                {
+                    event_loop.exit();
+                    return;
+                }
+
+                Self::update_frame_diagnostics(
+                    &mut self.last_frame_instant,
+                    &mut self.frame_time_history,
+                    &mut self.game,
+                );
+
+                {
+                    profiling::scope!("renderer::gamepad_events");
+                    self.game.insert_shared_resource(process_gamepad_events());
+                }
+                let scale_factor = (state.window.scale_factor() as f32).max(f32::EPSILON);
+                let screen_pos = self
+                    .game
+                    .get_shared_resource::<bones::MouseScreenPosition>()
+                    .and_then(|p| p.0);
+                let world_pos = screen_pos.and_then(|logical_sp| {
+                    screen_to_world_2d(
+                        &self.game,
+                        logical_sp * scale_factor,
+                        UVec2::new(state.size.width, state.size.height),
+                        scale_factor,
+                    )
+                });
+                self.game
+                    .insert_shared_resource(bones::MouseWorldPosition(world_pos));
+
+                let outcome = state.render(&mut self.game);
+
+                if let Some(mut rumble) =
+                    self.game.get_shared_resource_mut::<bones::GamepadsRumble>()
+                {
+                    self.rumble_manager.process(&mut rumble);
+                }
+
+                if let Some(mut keyboard_inputs) =
+                    self.game.get_shared_resource_mut::<bones::KeyboardInputs>()
+                {
+                    keyboard_inputs.key_events.clear();
+                }
+                if let Some(mut mouse_inputs) =
+                    self.game.get_shared_resource_mut::<bones::MouseInputs>()
+                {
+                    mouse_inputs.wheel_events.clear();
+                    mouse_inputs.button_events.clear();
+                    mouse_inputs.movement = Vec2::ZERO;
+                }
+
+                outcome
+            };
+
+            let action = self
+                .redraw_scheduler
+                .on_render_outcome(outcome, Instant::now());
+            apply_schedule_action(event_loop, &state.window, action);
+            return;
+        }
+
+        profiling::scope!("renderer::window_event");
+
+        // Forward non-redraw events to egui first (including key repeats for text editing).
         state.egui_renderer.handle_input(&state.window, &event);
 
         match event {
@@ -448,7 +634,19 @@ impl AppState {
                 {
                     bones_window.focused = focused;
                 }
-                if !focused {
+                if focused {
+                    if state.is_minimized() {
+                        let inner = state.window.inner_size();
+                        if inner.width > 0 && inner.height > 0 {
+                            state.resize(inner);
+                            state.sync_window_state(&mut self.game);
+                        }
+                    }
+                    if !state.is_minimized() {
+                        let action = self.redraw_scheduler.schedule_active();
+                        apply_schedule_action(event_loop, &state.window, action);
+                    }
+                } else {
                     if !self.pressed_keys.is_empty() {
                         if let Some(mut keyboard_inputs) =
                             self.game.get_shared_resource_mut::<bones::KeyboardInputs>()
@@ -480,98 +678,34 @@ impl AppState {
                     }
                 }
             }
+            WindowEvent::Occluded(false) => {
+                if state.is_minimized() {
+                    let inner = state.window.inner_size();
+                    if inner.width > 0 && inner.height > 0 {
+                        state.resize(inner);
+                        state.sync_window_state(&mut self.game);
+                    }
+                }
+                if !state.is_minimized() {
+                    let action = self.redraw_scheduler.schedule_active();
+                    apply_schedule_action(event_loop, &state.window, action);
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = state.window.inner_size();
                 state.resize(size);
                 state.sync_window_state(&mut self.game);
-            }
-            WindowEvent::RedrawRequested => {
-                let outcome = {
-                    profiling::scope!("renderer::frame");
-
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self
-                        .game
-                        .get_shared_resource::<bones::ExitBones>()
-                        .is_some_and(|exit| exit.0)
-                    {
-                        event_loop.exit();
-                        return;
-                    }
-
-                    Self::update_frame_diagnostics(
-                        &mut self.last_frame_instant,
-                        &mut self.frame_time_history,
-                        &mut self.game,
-                    );
-
-                    self.game.insert_shared_resource(process_gamepad_events());
-                    let scale_factor = (state.window.scale_factor() as f32).max(f32::EPSILON);
-                    let screen_pos = self
-                        .game
-                        .get_shared_resource::<bones::MouseScreenPosition>()
-                        .and_then(|p| p.0);
-                    let world_pos = screen_pos.and_then(|logical_sp| {
-                        screen_to_world_2d(
-                            &self.game,
-                            logical_sp * scale_factor,
-                            UVec2::new(state.size.width, state.size.height),
-                            scale_factor,
-                        )
-                    });
-                    self.game
-                        .insert_shared_resource(bones::MouseWorldPosition(world_pos));
-
-                    let outcome = state.render(&mut self.game);
-
-                    if let Some(mut rumble) =
-                        self.game.get_shared_resource_mut::<bones::GamepadsRumble>()
-                    {
-                        self.rumble_manager.process(&mut rumble);
-                    }
-
-                    if let Some(mut keyboard_inputs) =
-                        self.game.get_shared_resource_mut::<bones::KeyboardInputs>()
-                    {
-                        keyboard_inputs.key_events.clear();
-                    }
-                    if let Some(mut mouse_inputs) =
-                        self.game.get_shared_resource_mut::<bones::MouseInputs>()
-                    {
-                        mouse_inputs.wheel_events.clear();
-                        mouse_inputs.button_events.clear();
-                        mouse_inputs.movement = Vec2::ZERO;
-                    }
-
-                    outcome
-                };
-
-                profiling::finish_frame!();
-
-                match outcome {
-                    RenderOutcome::OutOfMemory => {
-                        event_loop.exit();
-                    }
-                    RenderOutcome::Minimized => {
-                        // Throttle minimized stepping to ~60 Hz instead of spinning at 100% CPU.
-                        let next_tick = Instant::now() + MINIMIZED_TICK_INTERVAL;
-                        self.minimized_next_tick = Some(next_tick);
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(next_tick));
-                    }
-                    RenderOutcome::Rendered | RenderOutcome::Skipped => {
-                        self.minimized_next_tick = None;
-                        event_loop.set_control_flow(ControlFlow::Poll);
-                        state.window.request_redraw();
-                    }
+                if size.width > 0 && size.height > 0 {
+                    let action = self.redraw_scheduler.schedule_active();
+                    apply_schedule_action(event_loop, &state.window, action);
                 }
             }
             WindowEvent::Resized(size) => {
                 state.resize(size);
                 state.sync_window_state(&mut self.game);
                 if size.width > 0 && size.height > 0 {
-                    self.minimized_next_tick = None;
-                    event_loop.set_control_flow(ControlFlow::Poll);
-                    state.window.request_redraw();
+                    let action = self.redraw_scheduler.schedule_active();
+                    apply_schedule_action(event_loop, &state.window, action);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -697,5 +831,73 @@ mod tests {
             target_os = "openbsd"
         ))]
         assert!(scancode.option().is_some());
+    }
+
+    #[test]
+    fn redraw_scheduler_keeps_visible_window_polling_and_recovers_from_missed_redraw() {
+        let mut sched = RedrawScheduler::default();
+        let t0 = Instant::now();
+
+        // Normal rendered and skipped frames always stay in Poll and request a redraw.
+        for outcome in [RenderOutcome::Rendered, RenderOutcome::Skipped] {
+            let action = sched.on_render_outcome(outcome, t0);
+            assert_eq!(action.control_flow, ControlFlow::Poll);
+            assert!(action.request_redraw);
+            assert!(!action.exit);
+
+            // Immediate about_to_wait after RedrawRequested does not duplicate request_redraw,
+            // and never switches to WaitUntil while visible.
+            let wait_action = sched.on_about_to_wait(false, t0);
+            assert_eq!(wait_action.control_flow, ControlFlow::Poll);
+            assert!(!wait_action.request_redraw);
+            assert!(!wait_action.exit);
+
+            // If an iteration finishes without RedrawRequested firing (missed/dropped redraw),
+            // about_to_wait guarantees a fresh request_redraw.
+            let recovery_action = sched.on_about_to_wait(false, t0);
+            assert_eq!(recovery_action.control_flow, ControlFlow::Poll);
+            assert!(recovery_action.request_redraw);
+            assert!(!recovery_action.exit);
+        }
+    }
+
+    #[test]
+    fn redraw_scheduler_throttles_minimized_and_resumes_immediately_when_visible() {
+        let mut sched = RedrawScheduler::default();
+        let t0 = Instant::now();
+
+        let min_action = sched.on_render_outcome(RenderOutcome::Minimized, t0);
+        assert_eq!(
+            min_action.control_flow,
+            ControlFlow::WaitUntil(t0 + MINIMIZED_TICK_INTERVAL)
+        );
+        assert!(!min_action.request_redraw);
+
+        // Before deadline while minimized: keep waiting without requesting redraw.
+        let before = sched.on_about_to_wait(true, t0 + Duration::from_millis(5));
+        assert_eq!(
+            before.control_flow,
+            ControlFlow::WaitUntil(t0 + MINIMIZED_TICK_INTERVAL)
+        );
+        assert!(!before.request_redraw);
+
+        // At deadline while minimized: request redraw and arm next fallback deadline.
+        let t1 = t0 + MINIMIZED_TICK_INTERVAL;
+        let at_deadline = sched.on_about_to_wait(true, t1);
+        assert_eq!(
+            at_deadline.control_flow,
+            ControlFlow::WaitUntil(t1 + MINIMIZED_TICK_INTERVAL)
+        );
+        assert!(at_deadline.request_redraw);
+
+        // Becoming visible clears any minimized throttling immediately.
+        let visible = sched.on_about_to_wait(false, t1 + Duration::from_millis(1));
+        assert_eq!(visible.control_flow, ControlFlow::Poll);
+        assert!(visible.request_redraw);
+
+        // OutOfMemory exits without requesting further redraws.
+        let oom = sched.on_render_outcome(RenderOutcome::OutOfMemory, t1);
+        assert!(oom.exit);
+        assert!(!oom.request_redraw);
     }
 }
