@@ -22,26 +22,42 @@ mod wasm {
         fn save(&mut self, data: Vec<SchemaBox>) {
             let mut buffer = Vec::new();
             let mut serializer = serde_yaml::Serializer::new(&mut buffer);
-            LoadedStorage(data)
-                .serialize(&mut serializer)
-                .expect("Failed to serialize to storage file.");
-            let data = String::from_utf8(buffer).unwrap();
-            let window = web_sys::window().unwrap();
-            let storage = window.local_storage().unwrap().unwrap();
-            storage.set_item(&self.storage_key, &data).unwrap();
+            if let Err(err) = LoadedStorage(data).serialize(&mut serializer) {
+                tracing::error!("Failed to serialize storage data: {err:?}");
+                return;
+            }
+            let Ok(data) = String::from_utf8(buffer) else {
+                tracing::error!("Serialized storage data was not valid UTF-8");
+                return;
+            };
+            let Some(window) = web_sys::window() else {
+                tracing::error!("Cannot save storage: browser window unavailable");
+                return;
+            };
+            let Ok(Some(storage)) = window.local_storage() else {
+                tracing::error!("Cannot save storage: browser localStorage unavailable");
+                return;
+            };
+            if let Err(err) = storage.set_item(&self.storage_key, &data) {
+                tracing::error!("Failed to write storage to localStorage: {err:?}");
+            }
         }
 
         fn load(&mut self) -> Vec<SchemaBox> {
-            let window = web_sys::window().unwrap();
-            let storage = window.local_storage().unwrap().unwrap();
-            let Some(data) = storage.get_item(&self.storage_key).unwrap() else {
+            let Some(window) = web_sys::window() else {
+                return default();
+            };
+            let Ok(Some(storage)) = window.local_storage() else {
+                return default();
+            };
+            let Ok(Some(data)) = storage.get_item(&self.storage_key) else {
                 return default();
             };
 
             match serde_yaml::from_str::<LoadedStorage>(&data) {
                 Ok(loaded) => loaded.0,
                 Err(e) => {
-                    log::error!(
+                    tracing::error!(
                         "Error deserializing storage from localStorage, ignoring data, \
                         it will be overwritten when saved: {e:?}"
                     );
@@ -59,42 +75,67 @@ mod native {
     use super::*;
 
     pub struct StorageBackend {
-        storage_path: std::path::PathBuf,
+        storage_path: Option<std::path::PathBuf>,
     }
 
     impl StorageBackend {
         pub fn new(qualifier: &str, organization: &str, application: &str) -> Self {
-            let project_dirs = directories::ProjectDirs::from(qualifier, organization, application)
-                .expect("Identify system data dir path");
-            Self {
-                storage_path: project_dirs.data_dir().join("storage.yml"),
-            }
+            let storage_path = match directories::ProjectDirs::from(
+                qualifier,
+                organization,
+                application,
+            ) {
+                Some(dirs) => Some(dirs.data_dir().join("storage.yml")),
+                None => {
+                    tracing::error!(
+                            "Could not determine persistent data directory for {qualifier}.{organization}.{application}; \
+                            persistent storage will be disabled"
+                        );
+                    None
+                }
+            };
+            Self { storage_path }
         }
     }
 
     impl StorageApi for StorageBackend {
         fn save(&mut self, data: Vec<SchemaBox>) {
-            if let Some(parent) = self.storage_path.parent() {
-                std::fs::create_dir_all(parent).expect("Failed to create storage directory");
+            let Some(storage_path) = &self.storage_path else {
+                return;
+            };
+            if let Some(parent) = storage_path.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    tracing::error!("Failed to create storage directory {:?}: {err}", parent);
+                    return;
+                }
             }
-            let file = std::fs::OpenOptions::new()
+            let file = match std::fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)
                 .create(true)
-                .open(&self.storage_path)
-                .expect("Failed to open storage file");
+                .open(storage_path)
+            {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::error!("Failed to open storage file {:?}: {err}", storage_path);
+                    return;
+                }
+            };
             let mut serializer = serde_yaml::Serializer::new(file);
-            LoadedStorage(data)
-                .serialize(&mut serializer)
-                .expect("Failed to serialize to storage file.");
+            if let Err(err) = LoadedStorage(data).serialize(&mut serializer) {
+                tracing::error!("Failed to serialize storage file {:?}: {err}", storage_path);
+            }
         }
 
         fn load(&mut self) -> Vec<SchemaBox> {
-            if self.storage_path.exists() {
+            let Some(storage_path) = &self.storage_path else {
+                return default();
+            };
+            if storage_path.exists() {
                 let result: anyhow::Result<LoadedStorage> = (|| {
                     let file = std::fs::OpenOptions::new()
                         .read(true)
-                        .open(&self.storage_path)
+                        .open(storage_path)
                         .context("Failed to open storage file")?;
                     let loaded: LoadedStorage = serde_yaml::from_reader(file)
                         .context("Failed to deserialize storage file")?;
@@ -104,15 +145,15 @@ mod native {
                 match result {
                     Ok(loaded) => loaded.0,
                     Err(e) => {
-                        log::error!(
+                        tracing::error!(
                             "Error deserializing storage file, ignoring file, \
-                        data will be overwritten when saved: {e:?}"
+                            data will be overwritten when saved: {e:?}"
                         );
                         default()
                     }
                 }
             } else {
-                if let Some(parent) = self.storage_path.parent() {
+                if let Some(parent) = storage_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 default()
@@ -169,14 +210,13 @@ impl<'de> Visitor<'de> for LoadedStorageVisitor {
                 .iter()
                 .find(|schema| schema.full_name.as_ref() == type_name)
             else {
-                log::warn!(
+                tracing::warn!(
                     "Cannot find schema registration for `{type_name}` while loading persisted \
                     storage. Make sure `{type_name}::register_schema()` is called before creating \
                     `BonesWgpuRenderer`, or ignore this warning if `{type_name}` is stale data \
                     from an older version of the app (it will be skipped and removed on next save)."
                 );
-                // Must consume the entry's value before continuing so serde's `MapAccess` stays
-                // aligned and does not misread the value (e.g. `"test"`) as the next map key.
+                // Consume the value so serde's MapAccess stays aligned.
                 let _ = map.next_value::<serde::de::IgnoredAny>()?;
                 continue;
             };

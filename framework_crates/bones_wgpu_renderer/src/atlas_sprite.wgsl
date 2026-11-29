@@ -1,9 +1,9 @@
-// Must match the Rust layout
+// Must match AtlasSpriteUniform in frame.rs (192 bytes, 16-byte aligned).
 struct AtlasSpriteUniform {
     entity_type:    u32,
-    camera_index:   u32,
     _pad0:          u32,
     _pad1:          u32,
+    _pad2:          u32,
     transform:      mat4x4<f32>,
     color_tint:     vec4<f32>,
 
@@ -24,32 +24,27 @@ struct AtlasSpriteUniform {
     shader_params1: vec4<f32>,
 };
 
-// Camera uniform, one per render pass 
 struct CameraUniform {
     transform: mat4x4<f32>,
     screen_size: vec2<f32>,
     time: f32,
-    _pad1: u32, // Padding to ensure 16-byte alignment
+    _pad1: u32,
 }
 
-// Bindings
 @group(0) @binding(0) var diffuseTex: texture_2d<f32>;
 @group(0) @binding(1) var texSampler: sampler;
 
-// All per-instance data lives here
 @group(1) @binding(0)
 var<storage, read> sprite_data: array<AtlasSpriteUniform>;
 
 @group(2) @binding(0)
 var<storage, read> camera: CameraUniform;
 
-// Quad vertex input
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) uv:       vec2<f32>,
 };
 
-// Data we pass to the fragment stage
 struct VertexOutput {
     @builtin(position) clipPos:    vec4<f32>,
     @location(0)       quad_uv:    vec2<f32>,
@@ -57,7 +52,6 @@ struct VertexOutput {
     @location(2)       world_pos:  vec2<f32>,
 };
 
-// Vertex Shader
 @vertex
 fn vs_main(
     vert: VertexInput,
@@ -66,70 +60,50 @@ fn vs_main(
     let inst = sprite_data[idx];
     var out: VertexOutput;
 
-    // Both sprites (0) and atlas/tiles (1) store their unscaled pixel size in `tile_size`.
+    // Must match PIXEL_SCALE in camera.rs.
     let pixel_scale = 0.001;
     let uv_size = inst.tile_size * pixel_scale;
-
-    // Scale position by UV size
     let scaled_position = vec3<f32>(
         vert.position.x * uv_size.x,
         vert.position.y * uv_size.y,
         vert.position.z
     );
 
-    // 1) Transform should use the same pixel_scale so 1 unit = 1 pixel
-    // Scale transform by pixel_scale to match sprite scaling
     let transform_scale = vec3<f32>(pixel_scale, pixel_scale, 1.0);
     let inst_mat = scale_translation(inst.transform, transform_scale);
+    out.clipPos = camera.transform * (inst_mat * vec4<f32>(scaled_position, 1.0));
 
-    // 2) apply camera→clip transform
-    out.clipPos = camera.transform * inst_mat * vec4(scaled_position, 1.0);
-
-    // 3) Apply per‑instance flip in normalized [0, 1] quad UV space
     var base_uv = vert.uv;
     if inst.flip_x == 1u { base_uv.x = 1.0 - base_uv.x; }
     if inst.flip_y == 1u { base_uv.y = 1.0 - base_uv.y; }
     out.quad_uv = base_uv;
 
-    // 4) Pass instance index and unscaled world pixel coordinate along
     out.inst_index = idx;
-    out.world_pos = (inst.transform * vec4(vert.position.xy * inst.tile_size, 0.0, 1.0)).xy;
+    out.world_pos = (inst.transform * vec4<f32>(vert.position.xy * inst.tile_size, 0.0, 1.0)).xy;
     return out;
 }
 
 fn resolve_atlas_uv(inst: AtlasSpriteUniform, quad_uv_in: vec2<f32>) -> vec2<f32> {
-    // If this is a tiled sheet sprite, compute the sub‐cell directly from [0, 1] `quad_uv`
     if inst.entity_type == 1u {
-        // Inset slightly inside [0, 1] (never more than 0.25 texels) so sampling at the 1.0
-        // boundary does not bleed into the adjacent tile in an unpadded spritesheet.
+        // Inset slightly inside [0, 1] (at most 0.25 texels) so unpadded spritesheet tiles never bleed.
         let safe_tile_size = max(inst.tile_size, vec2<f32>(1.0, 1.0));
         let eps = min(vec2<f32>(1e-4, 1e-4), vec2<f32>(0.25, 0.25) / safe_tile_size);
         let quad_uv = clamp(quad_uv_in, eps, vec2<f32>(1.0, 1.0) - eps);
 
-        // Normalize dimensions by image size
         let safe_image_size = max(inst.image_size, vec2<f32>(1.0, 1.0));
         let ts = inst.tile_size / safe_image_size;
         let ps = inst.padding / safe_image_size;
         let os = inst.offset / safe_image_size;
 
-        // Calculate tile position
         let cols = max(inst.columns, 1u);
         let col = inst.index % cols;
         let row = inst.index / cols;
 
-        // Calculate step size (tile + padding)
         let step = ts + ps;
-
-        // Calculate top-left corner of tile
         let tile_min = os + vec2<f32>(f32(col), f32(row)) * step;
-
-        // Calculate bottom-right corner of tile (exclude padding)
         let tile_max = tile_min + ts;
 
-        // 1) Quad UV -> tile UV (inside the atlas texture), clamped to [0, 1] so out-of-bounds
-        //    indices never bleed into unrelated sprites packed in the same AtlasPool texture.
         let tile_uv = clamp(mix(tile_min, tile_max, quad_uv), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-        // 2) Tile UV -> atlas-pool UV (inside the packed atlas pool rect)
         return mix(inst.uv_min, inst.uv_max, tile_uv);
     } else {
         let clamped_uv = clamp(quad_uv_in, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
@@ -147,15 +121,12 @@ fn scale_translation(matrix: mat4x4<f32>, translation_scale: vec3<f32>) -> mat4x
 }
 
 // @default_fragment
-// Fragment Shader
 @fragment
 fn fs_main(
     in: VertexOutput
 ) -> @location(0) vec4<f32> {
     let inst = sprite_data[in.inst_index];
     let uv = resolve_atlas_uv(inst, in.quad_uv);
-
-    // Sample the atlas at the correct UV and apply tint
-    let tex_col = textureSample(diffuseTex, texSampler, uv);
+    let tex_col = textureSampleLevel(diffuseTex, texSampler, uv, 0.0);
     return tex_col * inst.color_tint;
 }

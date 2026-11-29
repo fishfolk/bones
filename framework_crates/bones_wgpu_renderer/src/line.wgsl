@@ -1,9 +1,9 @@
-// Must match AtlasSpriteUniform in sprite.rs
+// Must match AtlasSpriteUniform in frame.rs (192 bytes, 16-byte aligned).
 struct AtlasSpriteUniform {
     entity_type:    u32,
-    camera_index:   u32,
     _pad0:          u32,
     _pad1:          u32,
+    _pad2:          u32,
     transform:      mat4x4<f32>,
     color_tint:     vec4<f32>,
 
@@ -55,7 +55,7 @@ fn vs_main(
     let inst = sprite_data[idx];
     var out: VertexOutput;
 
-    // entity_type == 3u: clip-space quad for clearing a camera viewport background
+    // entity_type == 3u: clip-space quad for clearing a custom camera viewport background.
     if inst.entity_type == 3u {
         out.clip_pos = vec4<f32>(vert.position, 0.0, 1.0);
         out.color = inst.color_tint;
@@ -72,7 +72,7 @@ fn vs_main(
     let transform_scale = vec3<f32>(pixel_scale, pixel_scale, 1.0);
     let inst_mat = scale_translation(inst.transform, transform_scale);
 
-    out.clip_pos = camera.transform * inst_mat * vec4<f32>(scaled_position, 1.0);
+    out.clip_pos = camera.transform * (inst_mat * vec4<f32>(scaled_position, 1.0));
     out.color = vert.color;
     return out;
 }
@@ -90,4 +90,3 @@ fn scale_translation(matrix: mat4x4<f32>, translation_scale: vec3<f32>) -> mat4x
         vec4<f32>(matrix[3].xyz * translation_scale, matrix[3].w)
     );
 }
-

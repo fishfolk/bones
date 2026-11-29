@@ -115,100 +115,152 @@ impl LineBuffers {
     }
 }
 
-/// Splits `path.points` into disconnected polyline subpaths according to `path.line_breaks`.
+/// Reusable tessellator for `Path2d` components.
 ///
-/// Each index `i` in `line_breaks` starts a new subpath at `points[i]` (i.e. `points[i - 1]` is
-/// not connected to `points[i]`), matching `bones_bevy_renderer` and `jumpy`'s debug line builder.
-fn process_segments(path: &Path2d) -> Vec<&[Vec2]> {
-    let mut segments = Vec::new();
-    if path.points.len() < 2 {
-        return segments;
-    }
-
-    let mut line_breaks = path.line_breaks.clone();
-    line_breaks.sort_unstable();
-    line_breaks.dedup();
-
-    let mut start = 0;
-    for &break_point in &line_breaks {
-        if break_point == 0 {
-            continue;
-        }
-        let end = break_point.min(path.points.len());
-        if start < end {
-            let segment = &path.points[start..end];
-            if segment.len() >= 2 {
-                segments.push(segment);
-            }
-        }
-        start = end;
-        if start >= path.points.len() {
-            break;
-        }
-    }
-
-    if start < path.points.len() {
-        let segment = &path.points[start..];
-        if segment.len() >= 2 {
-            segments.push(segment);
-        }
-    }
-
-    segments
+/// Two-point disconnected segments take a direct 4-vertex oriented quad fast path (avoiding `lyon`
+/// overhead for particle trails and wireframe overlays), while multi-segment polylines reuse a
+/// persistent `StrokeTessellator`.
+pub struct LineTessellator {
+    stroke: StrokeTessellator,
+    line_breaks_scratch: Vec<usize>,
+    lyon_scratch: VertexBuffers<Vertex, u32>,
 }
 
-// Tessellate path into vertex/index buffers
-pub fn tessellate_path(path: &Path2d) -> VertexBuffers<Vertex, u32> {
-    let mut geometry = VertexBuffers::new();
-    if path.points.len() < 2 || path.thickness <= 0.0 || !path.thickness.is_finite() {
-        return geometry;
+impl Default for LineTessellator {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    let segments = process_segments(path);
-    if segments.is_empty() {
-        return geometry;
-    }
-
-    let mut lyon_path_builder = Path::builder();
-    let mut has_valid_segment = false;
-
-    for segment in segments {
-        if !segment.iter().all(|p| p.is_finite()) {
-            continue;
+impl LineTessellator {
+    pub fn new() -> Self {
+        Self {
+            stroke: StrokeTessellator::new(),
+            line_breaks_scratch: Vec::new(),
+            lyon_scratch: VertexBuffers::new(),
         }
-        let mut points = segment.iter();
-        if let Some(first) = points.next() {
-            lyon_path_builder.begin(Point::new(first.x, first.y));
-            for point in points {
-                lyon_path_builder.line_to(Point::new(point.x, point.y));
+    }
+
+    /// Appends tessellated triangles for `path` into `out_vertices` and `out_indices` (using
+    /// indices relative to `base_vertex_offset` inside `out_vertices`). Returns `true` if any
+    /// triangles were produced.
+    pub fn tessellate_into(
+        &mut self,
+        path: &Path2d,
+        base_vertex_offset: usize,
+        out_vertices: &mut Vec<Vertex>,
+        out_indices: &mut Vec<u32>,
+    ) -> bool {
+        if path.points.len() < 2 || path.thickness <= 0.0 || !path.thickness.is_finite() {
+            return false;
+        }
+
+        self.line_breaks_scratch.clear();
+        self.line_breaks_scratch
+            .extend_from_slice(&path.line_breaks);
+        self.line_breaks_scratch.sort_unstable();
+        self.line_breaks_scratch.dedup();
+
+        let color = crate::convert::color_to_linear_rgba_f32(path.color);
+        let half_width = path.thickness * 0.5;
+        let initial_indices = out_indices.len();
+
+        let mut lyon_builder: Option<lyon::path::Builder> = None;
+
+        let mut handle_segment = |segment: &[Vec2]| {
+            if segment.len() < 2 || !segment.iter().all(|p| p.is_finite()) {
+                return;
             }
-            lyon_path_builder.end(false);
-            has_valid_segment = true;
+            if segment.len() == 2 {
+                let a = segment[0];
+                let b = segment[1];
+                let delta = b - a;
+                let len_sq = delta.length_squared();
+                if len_sq <= f32::EPSILON * f32::EPSILON {
+                    return;
+                }
+                let inv_len = len_sq.sqrt().recip();
+                let normal = Vec2::new(-delta.y * inv_len, delta.x * inv_len) * half_width;
+                let v0 = (out_vertices.len() - base_vertex_offset) as u32;
+                out_vertices.extend_from_slice(&[
+                    Vertex {
+                        position: (a + normal).to_array(),
+                        color,
+                    },
+                    Vertex {
+                        position: (a - normal).to_array(),
+                        color,
+                    },
+                    Vertex {
+                        position: (b - normal).to_array(),
+                        color,
+                    },
+                    Vertex {
+                        position: (b + normal).to_array(),
+                        color,
+                    },
+                ]);
+                out_indices.extend_from_slice(&[v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3]);
+            } else {
+                let builder = lyon_builder.get_or_insert_with(Path::builder);
+                let mut pts = segment.iter();
+                if let Some(first) = pts.next() {
+                    builder.begin(Point::new(first.x, first.y));
+                    for pt in pts {
+                        builder.line_to(Point::new(pt.x, pt.y));
+                    }
+                    builder.end(false);
+                }
+            }
+        };
+
+        let mut start = 0;
+        for &break_point in &self.line_breaks_scratch {
+            if break_point == 0 {
+                continue;
+            }
+            let end = break_point.min(path.points.len());
+            if start < end {
+                handle_segment(&path.points[start..end]);
+            }
+            start = end;
+            if start >= path.points.len() {
+                break;
+            }
         }
+        if start < path.points.len() {
+            handle_segment(&path.points[start..]);
+        }
+
+        if let Some(builder) = lyon_builder {
+            let lyon_path = builder.build();
+            let options = StrokeOptions::default().with_line_width(path.thickness);
+            self.lyon_scratch.vertices.clear();
+            self.lyon_scratch.indices.clear();
+
+            if let Err(err) = self.stroke.tessellate_path(
+                &lyon_path,
+                &options,
+                &mut BuffersBuilder::new(&mut self.lyon_scratch, |vertex: StrokeVertex| Vertex {
+                    position: vertex.position().to_array(),
+                    color,
+                }),
+            ) {
+                tracing::warn!("Path2d tessellation failed: {err:?}");
+            } else if !self.lyon_scratch.indices.is_empty() {
+                let vertex_bias = (out_vertices.len() - base_vertex_offset) as u32;
+                out_vertices.extend_from_slice(&self.lyon_scratch.vertices);
+                out_indices.extend(
+                    self.lyon_scratch
+                        .indices
+                        .iter()
+                        .map(|&idx| idx + vertex_bias),
+                );
+            }
+        }
+
+        out_indices.len() > initial_indices
     }
-
-    if !has_valid_segment {
-        return geometry;
-    }
-
-    let lyon_path = lyon_path_builder.build();
-    let options = StrokeOptions::default().with_line_width(path.thickness);
-    let color = crate::convert::color_to_linear_rgba_f32(path.color);
-
-    if let Err(err) = StrokeTessellator::new().tessellate_path(
-        &lyon_path,
-        &options,
-        &mut BuffersBuilder::new(&mut geometry, |vertex: StrokeVertex| Vertex {
-            position: vertex.position().to_array(),
-            color,
-        }),
-    ) {
-        log::warn!("Path2d tessellation failed: {err:?}");
-        geometry.vertices.clear();
-        geometry.indices.clear();
-    }
-
-    geometry
 }
 
 #[cfg(test)]
@@ -216,25 +268,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn process_segments_splits_before_line_break_indices() {
+    fn two_point_fast_path_splits_on_line_breaks_into_quads() {
         let a = Vec2::new(0.0, 0.0);
         let b = Vec2::new(10.0, 0.0);
         let c = Vec2::new(20.0, 20.0);
         let d = Vec2::new(30.0, 20.0);
 
-        // Matches `jumpy`'s `RapierDebugBackend`: push two endpoints, then push `points.len()`.
         let path = Path2d {
             points: vec![a, b, c, d],
             line_breaks: vec![2, 4],
             thickness: 2.0,
             ..Default::default()
         };
-        let segs = process_segments(&path);
-        assert_eq!(segs, vec![&[a, b][..], &[c, d][..]]);
 
-        let geom = tessellate_path(&path);
-        assert!(!geom.vertices.is_empty());
-        assert!(!geom.indices.is_empty());
+        let mut tess = LineTessellator::new();
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        assert!(tess.tessellate_into(&path, 0, &mut verts, &mut indices));
+        // Two disconnected 2-point segments -> 2 quads (8 vertices, 12 indices).
+        assert_eq!(verts.len(), 8);
+        assert_eq!(indices.len(), 12);
+    }
+
+    #[test]
+    fn multi_point_polyline_tessellates_with_lyon() {
+        let path = Path2d {
+            points: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 10.0),
+            ],
+            thickness: 2.0,
+            ..Default::default()
+        };
+
+        let mut tess = LineTessellator::new();
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        assert!(tess.tessellate_into(&path, 0, &mut verts, &mut indices));
+        assert!(!verts.is_empty());
+        assert!(!indices.is_empty());
     }
 
     #[test]
@@ -244,8 +317,12 @@ mod tests {
             thickness: 2.0,
             ..Default::default()
         };
-        let geom = tessellate_path(&bad);
-        assert!(geom.vertices.is_empty());
-        assert!(geom.indices.is_empty());
+
+        let mut tess = LineTessellator::new();
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        assert!(!tess.tessellate_into(&bad, 0, &mut verts, &mut indices));
+        assert!(verts.is_empty());
+        assert!(indices.is_empty());
     }
 }

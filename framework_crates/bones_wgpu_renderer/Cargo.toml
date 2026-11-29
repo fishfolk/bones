@@ -10,15 +10,17 @@ documentation.workspace = true
 categories.workspace    = true
 keywords.workspace      = true
 
+[features]
+default = []
+profile-with-puffin = ["profiling/profile-with-puffin"]
+
 [dependencies]
 bones_framework   = { version = "0.4.0", path = "../bones_framework" }
 bones_schema      = { path = "../bones_schema" }
 winit             = "0.30.9"
 wgpu              = "24"
-profiling         = "1.0.16"
+profiling         = "1.0.18"
 pollster          = "0.4.0"
-env_logger        = "0.11.6"
-log               = "0.4"
 tracing           = { workspace = true }
 bevy_tasks        = "0.11.3"
 image             = "0.24.9"
