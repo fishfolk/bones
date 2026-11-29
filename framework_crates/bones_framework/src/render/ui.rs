@@ -34,15 +34,141 @@ impl EguiInputHook {
     }
 }
 
+/// Callback invoked by [`EguiTextures`] to lazily upload an [`Image`] asset into `egui` on demand.
+///
+/// Implementations must allocate directly through [`egui::Context::tex_manager`] rather than
+/// calling [`egui::Context::load_texture`] or [`egui::Context::input`], because widgets such as
+/// [`BorderedFrame`](crate::render::ui::widgets::BorderedFrame) call [`EguiTextures::get`] while
+/// holding [`egui::Context::data`]'s read lock.
+pub type EguiTextureLoader =
+    Arc<dyn Fn(Handle<Image>) -> Option<(Cid, egui::TextureHandle)> + Sync + Send + 'static>;
+
+#[derive(Default)]
+struct LazyEguiTextures {
+    textures: HashMap<Handle<Image>, (Cid, egui::TextureHandle)>,
+    loader: Option<EguiTextureLoader>,
+}
+
 /// Resource that maps image handles to their associated egui textures.
-#[derive(HasSchema, Clone, Debug, Default, Deref, DerefMut)]
-pub struct EguiTextures(pub HashMap<Handle<Image>, egui::TextureId>);
+///
+/// Entries explicitly inserted via `DerefMut` (field `0`) are returned immediately. Otherwise, if
+/// the renderer has attached a lazy loader, [`Self::get`] and [`Self::try_get`] upload the
+/// requested [`Image`] into `egui` on first use—avoiding eager GPU uploads of sprites and dynamic
+/// simulation textures that are never rendered in UI.
+#[derive(HasSchema, Clone, Default)]
+#[schema(opaque)]
+pub struct EguiTextures(
+    /// Explicitly registered egui texture handles.
+    pub HashMap<Handle<Image>, egui::TextureHandle>,
+    Arc<std::sync::Mutex<LazyEguiTextures>>,
+);
+
+impl std::ops::Deref for EguiTextures {
+    type Target = HashMap<Handle<Image>, egui::TextureHandle>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for EguiTextures {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 impl EguiTextures {
+    /// Attach or clear the renderer's lazy texture loader callback.
+    pub fn set_loader(&self, loader: Option<EguiTextureLoader>) {
+        let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        cache.loader = loader;
+    }
+
+    /// Look up the [`egui::TextureId`] for `handle`, lazily uploading it into `egui` if needed.
+    ///
+    /// Returns `None` if the image is not loaded in [`AssetServer`] or exceeds GPU texture limits.
+    pub fn try_get(&self, handle: Handle<Image>) -> Option<egui::TextureId> {
+        if let Some(tex) = self.0.get(&handle) {
+            return Some(tex.id());
+        }
+
+        let loader = {
+            let cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, tex)) = cache.textures.get(&handle) {
+                return Some(tex.id());
+            }
+            cache.loader.clone()
+        }?;
+
+        let (cid, tex) = loader(handle)?;
+        let id = tex.id();
+        let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        cache.textures.insert(handle, (cid, tex));
+        Some(id)
+    }
+
     /// Get the [`egui::TextureId`] for the given bones [`Handle<Image>`].
     #[track_caller]
     pub fn get(&self, handle: Handle<Image>) -> egui::TextureId {
-        *self.0.get(&handle).unwrap()
+        self.try_get(handle)
+            .unwrap_or_else(|| panic!("Image handle {handle:?} is not available in EguiTextures"))
+    }
+
+    /// Refresh any lazily loaded `egui` textures whose asset [`Cid`] changed and evict handles
+    /// that were removed from [`AssetServer`].
+    ///
+    /// Work scales strictly with the number of images actually displayed in `egui` (zero work when
+    /// no `AssetServer` images are used in `egui`).
+    pub fn sync_with_assets(&self, asset_server: &AssetServer) {
+        let (stale, loader) = {
+            let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.textures.is_empty() {
+                return;
+            }
+            let mut stale = Vec::new();
+            cache.textures.retain(|handle, (cached_cid, _)| {
+                let Some(entry) = asset_server.store.asset_ids.get(&handle.untyped()) else {
+                    return false;
+                };
+                if *entry.value() != *cached_cid {
+                    stale.push(*handle);
+                }
+                true
+            });
+            if stale.is_empty() {
+                return;
+            }
+            (stale, cache.loader.clone())
+        };
+
+        let Some(loader) = loader else {
+            return;
+        };
+
+        for handle in stale {
+            if let Some((cid, tex)) = loader(handle) {
+                let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+                cache.textures.insert(handle, (cid, tex));
+            } else {
+                let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+                cache.textures.remove(&handle);
+            }
+        }
+    }
+
+    /// Remove `handle` from both explicit and lazy `egui` texture caches.
+    pub fn remove_texture(&mut self, handle: Handle<Image>) {
+        self.0.remove(&handle);
+        let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        cache.textures.remove(&handle);
+    }
+
+    /// Clear all explicit and lazy `egui` texture handles and detach any active loader.
+    pub fn clear_all(&mut self) {
+        self.0.clear();
+        let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        cache.textures.clear();
+        cache.loader = None;
     }
 }
 
@@ -180,13 +306,13 @@ pub trait EguiContextExt {
 
 impl EguiContextExt for &egui::Context {
     fn clear_focus(self) {
-        self.memory_mut(|r| r.request_focus(egui::Id::null()));
+        self.memory_mut(|r| r.request_focus(egui::Id::NULL));
     }
     fn get_state<T: Clone + Default + Sync + Send + 'static>(self) -> T {
-        self.data_mut(|data| data.get_temp_mut_or_default::<T>(egui::Id::null()).clone())
+        self.data_mut(|data| data.get_temp_mut_or_default::<T>(egui::Id::NULL).clone())
     }
     fn set_state<T: Clone + Default + Sync + Send + 'static>(self, value: T) {
-        self.data_mut(|data| *data.get_temp_mut_or_default::<T>(egui::Id::null()) = value);
+        self.data_mut(|data| *data.get_temp_mut_or_default::<T>(egui::Id::NULL) = value);
     }
 }
 
@@ -198,12 +324,67 @@ pub trait EguiResponseExt {
 
 impl EguiResponseExt for egui::Response {
     fn focus_by_default(self, ui: &mut egui::Ui) -> egui::Response {
-        if ui.ctx().memory(|r| r.focus().is_none()) {
+        if ui.ctx().memory(|r| r.focused().is_none()) {
             ui.ctx().memory_mut(|r| r.request_focus(self.id));
 
             self
         } else {
             self
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn egui_textures_loads_lazily_refreshes_on_cid_change_and_evicts_removed() {
+        let ctx = egui::Context::default();
+        let asset_server = AssetServer::new(DummyIo::new([]), Version::new(0, 1, 0));
+        let handle: Handle<Image> = UntypedHandle { rid: Ulid(11) }.typed();
+        let cid1 = Cid([1; 32]);
+        let cid2 = Cid([2; 32]);
+        asset_server.store.asset_ids.insert(handle.untyped(), cid1);
+
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let load_calls_clone = load_calls.clone();
+        let assets_clone = asset_server.clone();
+
+        let tex_manager = ctx.tex_manager();
+        let textures = EguiTextures::default();
+        textures.set_loader(Some(Arc::new(move |h| {
+            load_calls_clone.fetch_add(1, Ordering::SeqCst);
+            let cid = *assets_clone.store.asset_ids.get(&h.untyped())?.value();
+            let tex_id = tex_manager.write().alloc(
+                format!("test-{h:?}"),
+                egui::ImageData::from(egui::ColorImage::new([2, 2], egui::Color32::WHITE)),
+                egui::TextureOptions::NEAREST,
+            );
+            let tex = egui::TextureHandle::new(tex_manager.clone(), tex_id);
+            Some((cid, tex))
+        })));
+
+        // Unused assets are never uploaded on sync.
+        textures.sync_with_assets(&asset_server);
+        assert_eq!(load_calls.load(Ordering::SeqCst), 0);
+
+        // First request inside `ctx.data(...)` read lock loads lazily without deadlocking;
+        // second request hits cache.
+        let id1 = ctx.data(|_| textures.try_get(handle)).unwrap();
+        let id2 = textures.try_get(handle).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+
+        // Hot-reload CID change refreshes the cached handle on sync.
+        asset_server.store.asset_ids.insert(handle.untyped(), cid2);
+        textures.sync_with_assets(&asset_server);
+        assert_eq!(load_calls.load(Ordering::SeqCst), 2);
+
+        // Removing the asset from AssetServer evicts it from the lazy cache.
+        asset_server.store.asset_ids.remove(&handle.untyped());
+        textures.sync_with_assets(&asset_server);
+        assert!(textures.try_get(handle).is_none());
     }
 }
