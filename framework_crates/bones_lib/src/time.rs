@@ -122,7 +122,9 @@ impl Time {
     /// }
     /// ```
     pub fn update_with_instant(&mut self, instant: Instant) {
-        let raw_delta = instant - self.last_update.unwrap_or(self.startup);
+        // If instant is not later than last_update/startup - is zero
+        let raw_delta = instant.saturating_duration_since(self.last_update.unwrap_or(self.startup));
+
         let delta = if self.paused {
             Duration::ZERO
         } else {
